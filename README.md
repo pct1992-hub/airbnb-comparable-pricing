@@ -8,6 +8,8 @@ Estimates from the 20 most similar listings came closer to an Airbnb home's aski
 
 Read the full report: [PDF](report/airbnb-comparable-pricing.pdf) or [HTML](report/airbnb-comparable-pricing.html) (download the HTML file and open it in a browser).
 
+Explore the dashboard: [What Do Similar Listings Charge? on Tableau Public](https://public.tableau.com/app/profile/peter.thompson3425/viz/WhatDoSimilarListingsCharge/ComparablesMap). Click a listing to see its ten closest comparables, an estimate, and a range.
+
 ## The Business Question
 
 What do comparable listings charge, how close is that estimate to the actual rate, and when shouldn't you trust it?
