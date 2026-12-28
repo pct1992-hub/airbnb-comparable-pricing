@@ -1,0 +1,17 @@
+# Listing-level data stays on your computer. Inside Airbnb asks people not to
+# republish its data.
+data/raw/
+data/interim/
+
+# Rebuilt by the scripts
+figures/
+.quarto/
+report/*_files/
+
+# R and system files
+.Rproj.user/
+.Rhistory
+.RData
+.Ruserdata
+.DS_Store
+Thumbs.db
