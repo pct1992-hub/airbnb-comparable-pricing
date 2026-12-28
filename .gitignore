@@ -2,6 +2,7 @@
 # republish its data.
 data/raw/
 data/interim/
+data/processed/
 
 # Rebuilt by the scripts
 figures/
