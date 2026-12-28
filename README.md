@@ -77,6 +77,7 @@ Rscript R/06-price-range.R
 Rscript R/07-final-test.R final
 Rscript R/08-failure-analysis.R
 Rscript R/09-worked-examples.R
+Rscript R/10-export-dashboard.R
 quarto render
 ```
 
@@ -95,6 +96,7 @@ Script 04 can take 10 to 20 minutes. Script 07 refuses to run a second time, so 
 | `R/07-final-test.R` | Scores the final models on the test set, once |
 | `R/08-failure-analysis.R` | Finds where the estimates fail |
 | `R/09-worked-examples.R` | Explains four estimates through their comparables |
+| `R/10-export-dashboard.R` | Writes the files the Tableau dashboard reads to `data/processed/`, with new listing numbers |
 | `R/load-listings.R`, `R/functions.R`, `R/models.R` | Code shared by the scripts above |
 | `report/airbnb-comparable-pricing.qmd` | Source for the report |
 
