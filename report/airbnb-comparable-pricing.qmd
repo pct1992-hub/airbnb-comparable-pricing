@@ -1,0 +1,478 @@
+---
+title: "What Do Similar Listings Charge?"
+subtitle: "Pricing Airbnb Homes from Comparables in Chicago and Austin"
+author: "Peter Thompson"
+date: 2026-12-28
+date-format: long
+lang: en
+format:
+  html:
+    embed-resources: true
+    toc: true
+    toc-title: "Contents"
+    toc-depth: 2
+    theme: cosmo
+    fig-format: png
+    fig-dpi: 160
+    df-print: kable
+  pdf:
+    pdf-engine: xelatex
+    documentclass: article
+    papersize: letter
+    geometry: margin=1in
+    fontsize: 11pt
+    colorlinks: true
+    fig-pos: "!htb"
+    tbl-cap-location: top
+    include-in-header:
+      text: |
+        \usepackage{float}
+        \floatplacement{table}{H}
+        \usepackage[section]{placeins}
+        \usepackage{needspace}
+        \renewcommand{\arraystretch}{1.12}
+execute:
+  echo: false
+  warning: false
+  message: false
+---
+
+```{r}
+#| label: setup
+source("R/load-listings.R")
+source("R/functions.R")
+library(knitr)
+
+test <- readRDS("data/interim/test-results.rds")
+examples <- readRDS("data/interim/examples.rds")
+cities <- c("Chicago", "Austin")
+read_city <- function(name) setNames(lapply(cities, \(x)
+  readRDS(file.path("data/interim", paste0(name, tolower(x), ".rds")))), cities)
+listings <- read_city("")
+features <- read_city("features-")
+steps <- read_city("filters-")
+tuning <- read_city("tuning-")
+models <- c("Neighborhood Median", "KNN", "Linear Regression", "Linear SVR", "RBF SVR")
+
+money <- function(x) paste0(ifelse(round(x) < 0, "-", ""), "$",
+                            formatC(abs(round(x)), format = "d", big.mark = ","))
+signed <- function(x) ifelse(round(x) > 0, paste0("+", money(x)), money(x))
+pct <- function(x, digits = 1) paste0(formatC(x, format = "f", digits = digits), "%")
+count <- function(x) formatC(x, format = "d", big.mark = ",")
+
+result <- function(city, model, column) {
+  m <- test[[city]]$measures
+  m[[column]][as.character(m$Model) == model]
+}
+err <- function(city, model) money(result(city, model, "Average_Error_Dollars"))
+knn <- lapply(test, \(x) x$listings)
+inside <- vapply(knn, \(d) 100 * mean(d$nightly_rate >= d$lower & d$nightly_rate <= d$upper),
+                 numeric(1))
+width <- vapply(knn, \(d) median(d$upper - d$lower), numeric(1))
+n_test <- vapply(knn, nrow, integer(1))
+
+# In the web version, a bare dollar sign can be read as the start of a formula.
+plain_dollar <- function(x) if (is_latex_output()) as.character(x) else
+  gsub("$", "\\$", x, fixed = TRUE)
+# In the PDF, write tables so that they can't split across two pages.
+report_table <- function(data, align) {
+  if (is_latex_output()) kable(data, format = "latex", booktabs = TRUE, align = align,
+                               linesep = "")
+  else kable(data, align = align)
+}
+```
+
+## Summary {.unnumbered}
+
+**Comparable listings give a better estimate of an Airbnb asking rate than the neighborhood median, and a harder-to-explain model isn't worth using.** I tested four models on homes they had never seen, `r count(n_test[["Chicago"]])` in Chicago and `r count(n_test[["Austin"]])` in Austin.
+
+- **Comparables work.** Estimates from the 20 most similar listings missed the actual rate by `r err("Chicago", "KNN")` on average in Chicago and `r err("Austin", "KNN")` in Austin. The neighborhood median missed by `r err("Chicago", "Neighborhood Median")` and `r err("Austin", "Neighborhood Median")`.
+- **Being explainable cost almost nothing.** The model that is hardest to explain did no better, on average dollar error, than the best method that can be explained.
+- **The estimates are a starting point.** About half of them miss by more than 20%, and they run far too low on expensive homes.
+
+**Recommendation:** use comparables to show what similar homes ask, use regression to show what each feature goes with, and have a person decide when the estimate is above $400, the comparables are a weak match, or the home has something the data can't see.
+
+## The Business Question
+
+Anyone pricing a rental asks what similar homes charge. Hotels answer with a competitive set, and real estate agents answer with comparable sales. This project does the same for short-term rentals and measures how close the answer comes.
+
+It asks three things: what do comparable listings charge, how close is that estimate to the actual rate, and when shouldn't you trust it? It does not say what a listing should charge to earn the most.
+
+## The Data
+
+The data is publicly available from Inside Airbnb, an independent project that collects Airbnb listings. I used the September 2026 files for Chicago and Austin and analyzed each city separately.
+
+**The price column isn't a plain nightly rate.** It is the total for one quoted stay, divided by its nights. Some quotes include tax and some include a discount, so I rebuilt the nightly rate before both. Weekend quotes ran well above weeknight ones, so I kept only Sunday through Thursday nights. Every rate in this report is a **weeknight asking rate before tax and discounts**.
+
+```{r}
+#| label: tbl-filters
+#| tbl-cap: "Listings left after each filter."
+left_join(select(steps$Chicago, Filter = Step, Chicago = Remaining),
+          select(steps$Austin, Filter = Step, Austin = Remaining), by = "Filter") |>
+  filter(Filter != "Nightly Rate Can Be Read") |>  # removed no listings
+  mutate(across(c(Chicago, Austin), count), Filter = plain_dollar(Filter)) |>
+  report_table(align = "lrr")
+```
+
+@fig-bedrooms shows the rates that remain. The filters leave a specific market: active, entire homes booked for a few nights. The results don't cover private rooms, hotel rooms, stays of more than a week, weekends, or homes above $1,500 a night.
+
+```{r}
+#| label: fig-bedrooms
+#| fig-cap: "Dots and labels are medians. Bars cover the middle half of listings. Training listings only."
+#| fig-width: 7
+#| fig-height: 3.8
+bind_rows(listings) |>
+  filter(split == "train") |>
+  mutate(city = factor(city, cities),
+         Bedrooms = factor(if_else(bedrooms >= 6, "6+", as.character(bedrooms)),
+                           c(0:5, "6+"), c("Studio", 1:5, "6+"))) |>
+  group_by(city, Bedrooms) |>
+  summarise(low = quantile(nightly_rate, .25), mid = median(nightly_rate),
+            high = quantile(nightly_rate, .75), .groups = "drop") |>
+  ggplot(aes(Bedrooms, mid)) +
+  geom_linerange(aes(ymin = low, ymax = high), color = "#9dc8f7", linewidth = 2.6) +
+  geom_point(color = blue, size = 2.4) +
+  geom_text(aes(y = high, label = money(mid)), vjust = -0.8, size = 2.8, color = ink) +
+  facet_wrap(~city) +
+  scale_y_continuous(labels = scales::dollar, limits = c(0, NA),
+                     expand = expansion(mult = c(0, .09))) +
+  labs(title = "Asking Rates Rise with Bedrooms", x = "Bedrooms", y = "Weeknight Rate") +
+  theme_report() + theme(text = element_text(size = 10), plot.title = element_text(size = 12))
+```
+
+```{=latex}
+\needspace{16\baselineskip}
+```
+
+## How the Estimates Are Made
+
+I compared four models with a simple baseline, the median rate for the same neighborhood and bedroom count.
+
+| Method | Question It Answers | Can It Be Explained? |
+|:--|:----|:----|
+| Neighborhood Median | What is the middle rate for this neighborhood and bedroom count? | Yes. It is the baseline to beat. |
+| K-Nearest Neighbors (KNN) | What do the most similar listings charge? | Yes. It names the listings behind each estimate. |
+| Linear Regression | What does each feature go with? | Yes. Each feature has a percentage. |
+| Linear Support Vector Regression (SVR) | Does a different way of fitting straight lines help? | Yes. Its weights can be read. |
+| SVR with a Radial (RBF) Kernel | How much accuracy does a harder-to-explain method add? | No simple weights exist. |
+
+: What each method is for. {#tbl-methods}
+
+**What counts as similar.** Every model used location, guests, bedrooms, bathrooms, review score, and seven amenities: free on-site parking, gym, pool, washer, dishwasher, patio or balcony, and hot tub. KNN measured location in miles. The regression and both SVRs used neighborhoods. Every model counted bedrooms only up to five, because rates level off in larger homes.
+
+**A fair test.** One host can run many nearly identical listings, so I split the data by host. All of a host's listings were in either the training data or the test, never both. I chose every setting using training data only and used the test set once, after every model was final.
+
+**A rule set in advance.** Before the test, I decided the RBF model would be worth using only if its average dollar error was at least 5% lower than the better of KNN and the regression, with a 95% interval that excluded zero.
+
+## Results
+
+**Every model beat the neighborhood median in both cities,** as @fig-gain shows. The regression had the lowest average error in Chicago, and KNN and the RBF model tied in Austin.
+
+```{r}
+#| label: fig-gain
+#| fig-cap: "Dots show how many dollars closer each model is than the neighborhood median, on average. Lines are 95% intervals from resampling hosts."
+#| fig-width: 7
+#| fig-height: 2.9
+bind_rows(lapply(cities, \(x) mutate(test[[x]]$versus_baseline, City = x))) |>
+  mutate(City = factor(City, cities), Model = factor(Model, rev(models))) |>
+  ggplot(aes(Dollars_Better, Model)) +
+  geom_vline(xintercept = 0, color = "#999999", linewidth = 0.4) +
+  geom_linerange(aes(xmin = Lower, xmax = Upper), color = "#9dc8f7", linewidth = 1.8) +
+  geom_point(color = blue, size = 2.6) +
+  geom_text(aes(label = money(Dollars_Better)), vjust = -1, size = 2.8, color = ink) +
+  facet_wrap(~City) +
+  scale_x_continuous(labels = scales::dollar) +
+  labs(title = "All Four Models Improve on the Neighborhood Median",
+       x = "Reduction in Average Error", y = NULL) +
+  theme_report() + theme(text = element_text(size = 10), plot.title = element_text(size = 12),
+                         panel.grid.major.y = element_blank())
+```
+
+```{r}
+v <- lapply(test, `[[`, "verdict")
+```
+
+**The RBF model failed the rule in both cities** (@tbl-results). In Chicago, its average error was `r pct(-v$Chicago$Percent_Better)` higher than the regression's. In Austin, it matched KNN. It did have the lowest median percentage error in both cities, by about one point. That small edge on the typical listing isn't enough to give up an estimate that can be explained.
+
+**KNN and the regression are too close to separate.** The regression did better in Chicago and KNN did better in Austin, but both gaps are small enough to be chance.
+
+```{r}
+#| label: tbl-results
+#| tbl-cap: "Test results. Bias is the average of estimate minus actual, so a negative number means the estimates run low."
+bind_rows(lapply(cities, \(x) mutate(test[[x]]$measures, City = x))) |>
+  transmute(City, Model, `Average Error` = money(Average_Error_Dollars),
+            `Median % Error` = pct(Median_Percent_Error), `Within 20%` = pct(Percent_within_20),
+            Bias = signed(Bias_Dollars)) |>
+  report_table(align = "llrrrr")
+```
+
+### One Host Shapes the Chicago Result
+
+```{r}
+chi <- knn$Chicago
+largest <- names(which.max(table(chi$host_id)))
+rest <- filter(chi, host_id != largest)
+mae <- \(d, m) mean(abs(d[[m]] - d$nightly_rate))
+```
+
+One host runs `r sum(chi$host_id == largest)` of Chicago's `r nrow(chi)` test listings, mostly downtown apartments marketed as luxury units. Every model estimated them too low. Without that host, the four models' average errors fall between `r scales::dollar(min(sapply(models[-1], \(m) mae(rest, m))), accuracy = 0.1)` and `r scales::dollar(max(sapply(models[-1], \(m) mae(rest, m))), accuracy = 0.1)`.
+
+I ran this check after the test, so it explains the result and doesn't replace it. It suggests that the regression's lead over KNN in Chicago comes mostly from this host.
+
+## What Each Feature Goes With
+
+**Bathrooms, bedrooms, and hot tubs go with the largest differences in asking rate** (@fig-features). The regression compares homes that are alike in every other listed feature.
+
+```{r}
+#| label: fig-features
+#| fig-cap: "Difference in asking rate that goes with each feature. Lines are 95% intervals that account for hosts with many listings. An interval that crosses zero means the data can't tell whether there is a link."
+#| fig-width: 7
+#| fig-height: 4.2
+f <- bind_rows(lapply(cities, \(x) mutate(features[[x]]$values, City = x))) |>
+  mutate(City = factor(City, cities))
+order <- f |> group_by(Feature) |> summarise(m = mean(Percent)) |> arrange(m) |> pull(Feature)
+ggplot(f, aes(Percent, factor(Feature, order))) +
+  geom_vline(xintercept = 0, color = "#999999", linewidth = 0.4) +
+  geom_linerange(aes(xmin = Lower, xmax = Upper), color = "#9dc8f7", linewidth = 1.8) +
+  geom_point(color = blue, size = 2.4) +
+  facet_wrap(~City) +
+  scale_x_continuous(labels = \(x) paste0(x, "%")) +
+  labs(title = "Size and a Hot Tub Go with the Highest Rates",
+       x = "Difference in Asking Rate", y = NULL) +
+  theme_report() + theme(text = element_text(size = 10), plot.title = element_text(size = 12),
+                         panel.grid.major.y = element_blank())
+```
+
+@tbl-features turns the percentages into approximate dollars. These are links, not causes. Homes with hot tubs may also be nicer in ways the data doesn't record, so adding one wouldn't necessarily raise the rate by this much. In Austin, bedrooms overlap heavily with guests and bathrooms, so read those three values together.
+
+```{r}
+#| label: tbl-features
+#| tbl-cap: !expr paste0("Approximate dollar values at each city's median training rate, ", money(features$Chicago$median_rate), " in Chicago and ", money(features$Austin$median_rate), " in Austin. Ranges are 95% intervals.")
+cell <- \(d, m) paste0(signed(d$Percent / 100 * m), " (", money(d$Lower / 100 * m), " to ",
+                       money(d$Upper / 100 * m), ")")
+tibble(Feature = features$Chicago$values$Feature,
+       Chicago = cell(features$Chicago$values, features$Chicago$median_rate),
+       Austin = cell(features$Austin$values, features$Austin$median_rate)) |>
+  report_table(align = "lrr")
+```
+
+## A Range, Not One Number
+
+**The range held the actual rate `r pct(inside[["Chicago"]])` of the time in Chicago and `r pct(inside[["Austin"]])` in Austin.** The target was 80%. Each range drops the lowest and highest 6% of the comparables' rates and shows the rest.
+
+The ranges are wide. The typical one spans `r money(width[["Chicago"]])` in Chicago and `r money(width[["Austin"]])` in Austin. That is an honest picture of how much similar homes differ in what they ask.
+
+## Where the Estimates Fail
+
+**Expensive homes are estimated far too low.** Averaging similar listings pulls every estimate toward the middle, so cheap homes come out too high and expensive ones too low (@fig-actual).
+
+```{r}
+#| label: fig-actual
+#| fig-cap: "Each dot is one test listing. Dots below the line were estimated too low. Both axes use a log scale."
+#| fig-width: 7
+#| fig-height: 3.9
+bind_rows(knn) |>
+  mutate(city = factor(city, cities)) |>
+  ggplot(aes(nightly_rate, KNN)) +
+  geom_abline(color = "#999999", linewidth = 0.5) +
+  geom_point(color = blue, alpha = 0.35, size = 1.1, stroke = 0) +
+  facet_wrap(~city) +
+  scale_x_log10(labels = scales::label_dollar(accuracy = 1), breaks = c(100, 200, 400, 800, 1500)) +
+  scale_y_log10(labels = scales::label_dollar(accuracy = 1), breaks = c(100, 200, 400, 800, 1500)) +
+  coord_equal(xlim = c(65, 1500), ylim = c(65, 1500)) +
+  labs(title = "KNN Falls Short on Expensive Homes", x = "Actual Asking Rate",
+       y = "KNN Estimate") +
+  theme_report() + theme(text = element_text(size = 10), plot.title = element_text(size = 12))
+```
+
+```{r}
+trust <- bind_rows(lapply(cities, \(x) knn[[x]] |>
+  mutate(City = x, Kind = case_when(weak_match ~ "Weak-Match Warning",
+                                    KNN > 400 ~ "No Warning, Estimate above $400",
+                                    TRUE ~ "All Others")))) |>
+  mutate(Kind = factor(Kind, c("Weak-Match Warning", "No Warning, Estimate above $400",
+                               "All Others")), City = factor(City, cities)) |>
+  group_by(City, Kind) |>
+  summarise(Listings = n(), Error = mean(abs(KNN - nightly_rate)),
+            Within = 100 * mean(abs(KNN / nightly_rate - 1) <= .2), .groups = "drop")
+worst <- lapply(knn, \(d) {
+  d <- arrange(mutate(d, miss = abs(KNN - nightly_rate)), desc(miss))
+  top <- head(d, ceiling(nrow(d) / 10))
+  c(share = 100 * sum(top$miss) / sum(d$miss), flagged = 100 * mean(top$weak_match))
+})
+```
+
+A listing gets a weak-match warning when its closest comparables are unusually far away in size, location, and quality together. The warning helps, but it doesn't catch most large misses. The worst tenth of estimates causes `r pct(worst$Chicago[["share"]], 0)` of the total error in Chicago and `r pct(worst$Austin[["share"]], 0)` in Austin, and only `r pct(worst$Chicago[["flagged"]], 0)` and `r pct(worst$Austin[["flagged"]], 0)` of those listings had a warning. A high estimate is a second reason for caution.
+
+```{r}
+#| label: tbl-trust
+#| tbl-cap: "KNN accuracy by what a manager can see before knowing the actual rate. I chose the $400 cutoff after seeing the test results, so it hasn't been tested on new listings."
+trust |>
+  transmute(City, `Kind of Estimate` = plain_dollar(Kind), Listings,
+            `Average Error` = money(Error), `Within 20%` = pct(Within, 0)) |>
+  report_table(align = "llrrr")
+```
+
+## Four Estimates Explained
+
+I picked these four test listings by fixed rules, so they weren't chosen to flatter the method. Each table shows the five closest of the 20 comparables. Closest means most alike in size, location, and quality together.
+
+```{r}
+example_estimates <- function(n) {
+  x <- examples$examples[[n]]$listing
+  tibble(`Actual Rate` = money(x$nightly_rate), `KNN Estimate` = money(x$KNN),
+         `KNN Range` = paste(money(x$lower), "to", money(x$upper)),
+         Regression = money(x$`Linear Regression`), RBF = money(x$`RBF SVR`),
+         `Neighborhood Median` = money(x$`Neighborhood Median`)) |>
+    report_table(align = "rrrrrr")
+}
+example_comparables <- function(n) {
+  area <- if (examples$examples[[n]]$listing$city == "Austin") "ZIP Code" else "Neighborhood"
+  examples$examples[[n]]$comparables |> head(5) |>
+    transmute(Comparable = Rank, Area = Neighborhood, `Miles Away` = sprintf("%.1f", Miles_Away),
+              Guests, Bedrooms, Bathrooms, Rate = money(Rate)) |>
+    rename(!!area := Area) |>
+    report_table(align = "rlrrrrr")
+}
+```
+
+### Example 1: A Typical Chicago Estimate
+
+A two-bedroom, two-bathroom apartment for four guests in Albany Park, with a review score of 5.0.
+
+```{r}
+example_estimates(1)
+example_comparables(1)
+```
+
+The comparables mostly make sense. They are close in size, and four of the five are within a mile. Their rates still run from \$139 to \$402. The listing describes a recent renovation and a private bathroom for each bedroom, which the data doesn't record. @fig-map shows where they are.
+
+```{r}
+#| label: fig-map
+#| fig-pos: "H"
+#| fig-cap: "The diamond is the listing, and the dots are its 20 comparables. The five closest matches are darker and labeled with their asking rates. Locations are approximate because Airbnb blurs them."
+#| fig-width: 5
+#| fig-height: 4.2
+one <- examples$examples[[1]]$listing
+train <- filter(listings$Chicago, split == "train")
+near <- train[test$Chicago$neighbors$index[match(one$id, knn$Chicago$id), ], ] |>
+  mutate(rank = row_number(), east = miles_east - one$miles_east,
+         north = miles_north - one$miles_north)
+ggplot(near, aes(east, north)) +
+  geom_point(aes(color = rank <= 5), size = 2.6) +
+  geom_text(data = filter(near, rank <= 5), aes(label = money(nightly_rate)), vjust = -0.9,
+            hjust = if_else(filter(near, rank <= 5)$rank == 4, 0, 0.7), size = 3, color = ink) +
+  annotate("point", x = 0, y = 0, shape = 18, size = 5, color = "#f47230") +
+  annotate("segment", x = -0.03, y = 0.12, xend = -0.12, yend = 0.68, color = "#999999") +
+  annotate("text", x = -0.12, y = 0.85, label = paste("Listing:", money(one$nightly_rate)),
+           size = 3.1, fontface = "bold", color = ink) +
+  scale_color_manual(values = c(`TRUE` = "#0f4a96", `FALSE` = "#84b9f3"), guide = "none") +
+  coord_equal() +
+  scale_x_continuous(expand = expansion(mult = 0.1)) +
+  scale_y_continuous(expand = expansion(mult = 0.1)) +
+  labs(title = "Where Example 1's Comparables Are", x = "Miles East", y = "Miles North") +
+  theme_report() + theme(text = element_text(size = 10), plot.title = element_text(size = 12))
+```
+
+```{=latex}
+\needspace{6\baselineskip}
+```
+
+This listing also shows what each method tells a pricing manager:
+
+- **KNN** shows 20 similar homes asking from \$139 to \$421, and the manager can look at each one.
+- **The regression** can be followed one step at a time, as the next table shows.
+- **The RBF model** says \$259 and gives no direct explanation.
+
+```{r}
+#| label: tbl-steps
+#| tbl-cap: "How the regression reaches its estimate for Example 1."
+examples$regression_steps |>
+  transmute(Step, Change = if_else(is.na(Percent), "", paste0(ifelse(Percent > 0, "+", ""),
+                                                             pct(Percent))),
+            `Running Estimate` = money(Running_Estimate)) |>
+  report_table(align = "lrr")
+```
+
+```{=latex}
+\needspace{17\baselineskip}
+```
+
+### Example 2: A Typical Austin Estimate
+
+A three-bedroom, two-bathroom home for six guests in ZIP code 78702, with a review score of 5.0.
+
+```{r}
+example_estimates(2)
+example_comparables(2)
+```
+
+The comparables make sense. All five are three-bedroom homes within a mile and a half. The listing's description mentions high-end finishes, which the data can't see. It also mentions a dishwasher that is missing from its amenities list, so the data itself has gaps.
+
+```{=latex}
+\needspace{17\baselineskip}
+```
+
+### Example 3: A Weak Match in Austin
+
+A four-bedroom, two-bathroom home for eight guests in ZIP code 78759, with a pool, a hot tub, and a review score of 4.41.
+
+```{r}
+example_estimates(3)
+example_comparables(3)
+```
+
+The comparables make sense only in part, and the warning says so. A low score with a pool and a hot tub is an unusual mix. Two of the five comparables also have both, and they ask \$438 and \$393, the highest of the five. A manager should give those two more weight than the model does.
+
+```{=latex}
+\needspace{17\baselineskip}
+```
+
+### Example 4: A Miss in Chicago
+
+A two-bedroom, two-bathroom home for four guests in Lake View, with a review score of 4.99.
+
+```{r}
+example_estimates(4)
+example_comparables(4)
+```
+
+The comparables are good matches, and all three models agree within \$6, yet the actual rate is above the top of the range. The listing says it is a one-minute walk from Wrigley Field and has an extra office. That may explain the higher rate, but the data can't confirm it. This is when a manager should override the estimate.
+
+```{=latex}
+\needspace{20\baselineskip}
+```
+
+## Recommendation
+
+| Situation | What to Use |
+|:-----|:-----|
+| Showing what similar homes ask | KNN, because it names the listings behind the estimate |
+| Asking what a bedroom, bathroom, or amenity goes with | Linear regression, because it gives a percentage and a range |
+| Estimating a typical home | Either one, checked against the comparables |
+| The KNN estimate is above \$400 | A person decides, starting from the range |
+| The listing has a weak-match warning | A person decides, after reading the comparables |
+| The home has something the data misses, such as a view, a renovation, or a landmark next door | A person decides, because no model here can see it |
+
+: When to use each method. {#tbl-recommendation}
+
+Leave the RBF model out. Its accuracy isn't worth losing the explanation.
+
+## Limitations
+
+1. **These are asking rates, not bookings.** The estimates describe what similar listings ask, not what guests pay or what would earn the most.
+2. **Each listing has one quote.** The data is a snapshot from September 2026, for check-ins within 60 days. In Austin, rates quoted for mid-October to mid-November ran higher than those for late September, and the models don't account for the date.
+3. **Cleaning fees are unclear.** The quotes never list them separately, so I can't tell whether the rates include them.
+4. **Locations are approximate,** because Airbnb blurs them.
+5. **Quality, photos, and views are mostly missing.** A listing priced above its comparables isn't necessarily overpriced.
+6. **The regression shows links, not causes.**
+7. **Two cities don't stand for every market.** The results cover weeknights in entire homes from \$50 to \$1,500 a night.
+8. **Inside Airbnb is an independent housing advocacy project.** Airbnb didn't supply the data.
+
+## Data Source {.unnumbered}
+
+Inside Airbnb. (2026). *Chicago Airbnb listings data, September 2026* [Data set]. Housing Justice Data Lab. <https://insideairbnb.com/get-the-data/>
+
+Inside Airbnb. (2026). *Austin Airbnb listings data, September 2026* [Data set]. Housing Justice Data Lab. <https://insideairbnb.com/get-the-data/>
+
+Both are licensed under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). I filtered the listings and rebuilt the nightly rates. This is an independent project and isn't affiliated with Inside Airbnb or Airbnb.
